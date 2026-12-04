@@ -157,7 +157,7 @@ void main(void)
     DAB_HAL_enablePWM();
     // =========================================================
 
-    static int tick_counter = 0;
+    //static int tick_counter = 0;
 
     while (1)
     {

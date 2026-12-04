@@ -15,4 +15,5 @@
 	<filesToOpen value=""/>
 	<connection value="common/targetdb/connections/TIXDS100v3_Dot7_Connection.xml"/>
 	<isTargetManual value="false"/>
+	<activeTargetConfiguration value="targetConfigs/TMS320F2800137.ccxml"/>
 </projectOptions>
