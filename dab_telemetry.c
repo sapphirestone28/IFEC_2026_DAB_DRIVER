@@ -7,8 +7,6 @@
 
 #include "dab_telemetry.h"
 
-//DEBUG Varibale
-// variable to check if packets are being transmitted or not 
 volatile uint32_t telemetery_tx_count = 0;
 
 void DAB_Telemetry_Init(void)
