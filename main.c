@@ -3,16 +3,32 @@
 //  TITLE:  1kW DAB Closed-Loop Controller (CC-CP-CV & V2G)
 // #############################################################################
 
-#include "driverlib.h"
-#include "device.h"
 #include "board.h"
 #include "c2000ware_libraries.h"
+#include "device.h"
+#include "driverlib.h"
 
+#include "dab_control.h"
+#include "dab_filter.h"
 #include "dab_hal.h"
 #include "dab_scaling.h"
-#include "dab_filter.h"
-#include "dab_control.h"
 #include "dab_telemetry.h"
+
+// ---------------------------------------------------------
+// BUILD-TIME MODE SELECT (rebuild after changing)
+//   1 = Closed loop (PI: CC-CP-CV / V2G)
+//   0 = Open loop  (manual phase via test_phase / test_direction)
+// ---------------------------------------------------------
+#define CLOSED_LOOP_MODE 1
+
+// Phase limits. 1 pu = 360 deg; 0.25 pu = 90 deg (DAB peak-power point)
+#define PHASE_MAX_PU 0.25f           // hard backstop + DAC full scale
+#define OPENLOOP_PHASE_MAX_DEG 35.0f // manual test limit
+#define DEG_TO_PU 0.0027777778f      // 1/360
+
+// Hardware DAC on ePWM7B: 0..0.25 pu -> CMPB 240..0
+#define DAC_PERIOD_TICKS 240.0f
+#define DAC_PU_GAIN 960.0f // DAC_PERIOD_TICKS / PHASE_MAX_PU
 
 // ---------------------------------------------------------
 // GLOBALS
@@ -21,7 +37,7 @@ DAB_HAL_RawSensors_t dab_sensors;
 extern DAB_Measurements_t dab_meas;
 
 volatile float current_phase_command = 0.0f;
-volatile int   current_direction = 1;
+volatile int current_direction = 1;
 
 // Profiling Variables
 volatile uint32_t isr_start_time = 0;
@@ -29,11 +45,14 @@ volatile uint32_t isr_end_time = 0;
 volatile uint32_t isr_total_cycles = 0;
 
 // Hardware Controls (Edit in CCS Expressions!)
-volatile int clear_hardware_faults = 0; // Set to 1 to clear trips
-volatile int enable_gate_drivers = 0;   // Start at 0 for safety!
+volatile int clear_hardware_faults = 0; // Set to 1 (with drivers OFF) to clear a latched trip
+volatile int enable_gate_drivers = 0;   // Set to 1 to start, 0 to stop. Forced to 0 on any fault.
 
-// Open-Loop Manual Test Variables (Currently Commented Out)
-volatile float test_phase = 0.0f; // Degrees (0 to 90)
+// Internal run state: written ONLY by the main-loop state machine
+volatile int control_running = 0;
+
+// Open-Loop Manual Test Variables (used only when CLOSED_LOOP_MODE == 0)
+volatile float test_phase = 0.0f; // Degrees (clamped 0 to OPENLOOP_PHASE_MAX_DEG)
 volatile int test_direction = 1;  // 1 = Charge (G2V), -1 = Discharge (V2G)
 
 // Master Variables sent to Hardware
@@ -53,7 +72,7 @@ __interrupt void DAB_Fast_ISR(void)
     // 1. Read Raw Sensors
     DAB_HAL_readSensors(&dab_sensors);
 
-    // 2. Filter Voltages
+    // 2. Filter Voltages (filters always run, so they are settled at enable)
     float smooth_V_bus_raw = DAB_Run_Voltage_Filter(&filt_V_bus, dab_sensors.V_bus_raw);
     float smooth_V_bat_raw = DAB_Run_Voltage_Filter(&filt_V_bat, dab_sensors.V_bat_raw);
 
@@ -71,40 +90,56 @@ __interrupt void DAB_Fast_ISR(void)
     dab_meas.P_bat_pu = dab_meas.P_bat_W * P_BASE_INV;
 
     // =========================================================
-    // 5. CLOSED-LOOP CONTROL MATH
+    // 5. CONTROL
+    //    Local (non-volatile) outputs: no casting away volatile.
+    //    Control runs ONLY while PWM is enabled -> no integrator windup.
     // =========================================================
+    float phase_pu = 0.0f;
+    int dir = 1;
 
-    // --> CLOSED LOOP ACTIVE: PI controllers calculate phase and direction
-    DAB_Run_Control(&dab_meas, (float*)&active_phase_pu, (int*)&active_direction);
+    if (control_running)
+    {
+#if CLOSED_LOOP_MODE
+        // --> CLOSED LOOP: PI controllers calculate phase and direction
+        DAB_Run_Control(&dab_meas, &phase_pu, &dir);
+#else
+        // --> OPEN LOOP: manual phase from CCS
+        float ph_deg = test_phase;
+        if (ph_deg > OPENLOOP_PHASE_MAX_DEG)
+            ph_deg = OPENLOOP_PHASE_MAX_DEG;
+        if (ph_deg < 0.0f)
+            ph_deg = 0.0f;
+        phase_pu = ph_deg * DEG_TO_PU;
+        dir = test_direction;
+#endif
+    }
+    // else: PWM off -> hold zero phase, controller idle
 
-    // ---> OPEN LOOP (Manual Override): Uncomment below block to run Open-Loop
+    // Backstop clamp: protects hardware and keeps the DAC mapping in range
+    if (phase_pu > PHASE_MAX_PU)
+        phase_pu = PHASE_MAX_PU;
+    if (phase_pu < 0.0f)
+        phase_pu = 0.0f;
+    // Keep -1 / 0 (standby) / +1. Standby must reach the HAL as 0.
+    if (dir > 1)
+        dir = 1;
+    if (dir < -1)
+        dir = -1;
 
-    // Safety clamp user input BEFORE math
-    // if (test_phase > 35.0f)
-    //     test_phase = 35.0f;
-    // if (test_phase < 35.0f)
-    //     test_phase = 35.0f;
+    active_phase_pu = phase_pu;
+    active_direction = dir;
+    current_phase_command = phase_pu;
+    current_direction = dir;
 
-    // Convert Degrees to PU (1 / 360 = 0.0027777778f)
-    active_phase_pu = test_phase * 0.0027777778f;
-    active_direction = test_direction;
-
-    // =========================================================
-
-
-    current_phase_command = active_phase_pu;
-    current_direction = active_direction;
     // 6. Send commands to Hardware
-    DAB_HAL_updatePhaseShift(active_phase_pu, active_direction);
+    DAB_HAL_updatePhaseShift(phase_pu, dir);
 
     // 7. Clear Interrupts
     ADC_clearInterruptStatus(myADC1_BASE, ADC_INT_NUMBER1);
     ADC_clearInterruptStatus(myADC2_BASE, ADC_INT_NUMBER1);
 
     isr_end_time = CPUTimer_getTimerCount(myCPUTIMER0_BASE);
-    isr_total_cycles = isr_start_time - isr_end_time;
-
-    
+    isr_total_cycles = isr_start_time - isr_end_time; // down-counter
 
     GPIO_writePin(myGPIOdebug, 0); // End ISR Profiling
     Interrupt_clearACKGroup(INTERRUPT_ACK_GROUP1);
@@ -132,107 +167,116 @@ void main(void)
 
     DAB_HAL_Init();
     DAB_Filter_Init();
-    DAB_Control_Init(); // CRITICAL: Initializes PI controllers!
+    DAB_Control_Init(); // Initializes PI controllers
     DAB_Telemetry_Init();
 
-    // Using ADCA (myADC1) trigger as requested
+    // Using ADCA (myADC1) trigger
     Interrupt_register(INT_myADC1_1, &DAB_Fast_ISR);
+
+    // PWM off, controller idle, no start request before interrupts go live
+    DAB_HAL_disablePWM();
+    control_running = 0;
+    enable_gate_drivers = 0;
 
     EINT;
     ERTM;
 
+    // 5 s boot window: both LEDs blink together. Apply HV now.
     int boot_timer;
-    DAB_HAL_disablePWM();
+    GPIO_writePin(LED_DEBUG, 0);
+    GPIO_writePin(LED_DEBUG_2, 0);
     for (boot_timer = 0; boot_timer < 50; boot_timer++)
     {
-        // Toggle LEDs rapidly so user knows board is alive and waiting
         GPIO_togglePin(LED_DEBUG);
-        delay_loop(); // 50 * 100ms = 5000ms (5 seconds)
+        GPIO_togglePin(LED_DEBUG_2);
+        delay_loop(); // 50 * 100 ms = 5 s
     }
 
-    // Clear any EMI noise trips that happened when high voltage was turned on
+    // Clear any EMI noise trips from HV switch-on. Drivers stay OFF:
+    // start manually by setting enable_gate_drivers = 1 in CCS.
     DAB_HAL_clearHardwareTrips();
     clear_hardware_faults = 0;
+    GPIO_writePin(LED_DEBUG, 0);
+    GPIO_writePin(LED_DEBUG_2, 0);
 
-    // Enable drivers to let PI loops take control!
-    enable_gate_drivers = 1;
-    DAB_HAL_enablePWM();
-    // =========================================================
-
-    //static int tick_counter = 0;
+    // LED map:
+    //   Running/idle, no fault : LED_DEBUG blinks (heartbeat), LED_DEBUG_2 off
+    //   Fault latched          : heartbeat stops;
+    //                            LED_DEBUG   solid = over-current (DCAEVT1)
+    //                            LED_DEBUG_2 solid = over-voltage (DCBEVT1)
 
     while (1)
     {
-        // 1. Fault Management
-
-
-
+        // =========================================================
+        // 1. FAULT MANAGEMENT
+        // =========================================================
         uint16_t tz_flags = EPWM_getTripZoneFlagStatus(myEPWM4_BASE);
 
-                // Check if the One-Shot Trip (OST) Latch has been triggered
-                if ((tz_flags & EPWM_TZ_FLAG_OST) != 0)
-                {
-                    // A Fault has occurred! The PWMs are currently locked OFF.
-
-                    // Did Current (TRIP4 -> DCAEVT1) cause it?
-                    if ((tz_flags & EPWM_TZ_FLAG_DCAEVT1) != 0) {
-                        GPIO_writePin(LED_DEBUG, 1);   // Solid ON
-                    }
-
-                    // Did Voltage (TRIP5 -> DCBEVT1) cause it?
-                    if ((tz_flags & EPWM_TZ_FLAG_DCBEVT1) != 0) {
-                        GPIO_writePin(LED_DEBUG_2, 1); // Solid ON
-                    }
-                }
-                else
-                {
-                    // NORMAL OPERATION (No Faults)
-                    // Blink LED_DEBUG as a heartbeat to show the background loop is alive
-                    GPIO_togglePin(LED_DEBUG_2);
-
-                    // Ensure the Voltage fault LED stays offs
-                    GPIO_writePin(LED_DEBUG, 0);
-                }
-
-        // 2. Gate Driver Management
-        if (enable_gate_drivers == 1)
+        if ((tz_flags & EPWM_TZ_FLAG_OST) != 0)
         {
-            DAB_HAL_enablePWM();
+            // Hardware has already forced PWMs off. Latch software state OFF
+            // and drop the start request so nothing auto-restarts.
+            if (control_running)
+            {
+                DINT;
+                DAB_HAL_disablePWM();
+                control_running = 0;
+                EINT;
+            }
+            enable_gate_drivers = 0;
+
+            GPIO_writePin(LED_DEBUG, ((tz_flags & EPWM_TZ_FLAG_DCAEVT1) != 0) ? 1 : 0);
+            GPIO_writePin(LED_DEBUG_2, ((tz_flags & EPWM_TZ_FLAG_DCBEVT1) != 0) ? 1 : 0);
+
+            // Manual clear from CCS (drivers are guaranteed OFF here)
+            if (clear_hardware_faults == 1)
+            {
+                DAB_HAL_clearHardwareTrips();
+                clear_hardware_faults = 0;
+            }
         }
         else
         {
-            DAB_HAL_disablePWM();
+            clear_hardware_faults = 0; // nothing latched
+            GPIO_togglePin(LED_DEBUG); // heartbeat
+            GPIO_writePin(LED_DEBUG_2, 0);
+
+            // =====================================================
+            // 2. GATE DRIVER MANAGEMENT (edge-triggered, not every loop)
+            // =====================================================
+            if ((enable_gate_drivers == 1) && (control_running == 0))
+            {
+                // START: reset PI states, then enable. Atomic w.r.t. the ISR.
+                DINT;
+                DAB_Control_Init();
+                control_running = 1;
+                DAB_HAL_enablePWM();
+                EINT;
+            }
+            else if ((enable_gate_drivers == 0) && (control_running == 1))
+            {
+                // STOP
+                DINT;
+                DAB_HAL_disablePWM();
+                control_running = 0;
+                EINT;
+            }
         }
 
         // =========================================================
-        // 3. OPTIONAL AUTOMATED SEQUENCE
+        // 3. HARDWARE DAC (ePWM7B duty) -> multimeter
+        //    0.0..0.25 pu -> CMPB 240..0. Phase is clamped in the ISR,
+        //    so this cannot underflow.
         // =========================================================
-
-//
-//        tick_counter++;
-//        if (tick_counter >= 110)
-//        {
-//            tick_counter = 0;
-//            test_phase += 5.0f; // Jump 5 degrees
-//
-//            if (test_phase > 55.0f) {
-//                test_phase = 55.0f;
-//            }
-//        }
-
-
-        // =========================================================
-        // 4. THE HARDWARE DAC (ePWM7B Duty Cycle)
-        // Passes active_phase_pu out to a multimeter!
-        // Maps 0.0 to 0.25 PU directly to 0-240 ticks (0% to 100% duty)
-        // Math: 240 - (PU * 4 * 240) = 240 - (PU * 960)
-        // =========================================================
-        uint16_t dac_cmpb = 240 - (uint16_t)(active_phase_pu * 960.0f);
+        float dac_pu = active_phase_pu; // single read of ISR-owned value
+        uint16_t dac_cmpb = (uint16_t)(DAC_PERIOD_TICKS - (dac_pu * DAC_PU_GAIN));
         EPWM_setCounterCompareValue(myEPWM7_BASE, EPWM_COUNTER_COMPARE_B, dac_cmpb);
 
-        DAB_Telemetry_Transmit_Binary(&dab_sensors, &dab_meas, current_phase_command, current_direction);
-        // 5. Heartbeats
-        GPIO_togglePin(LED_DEBUG);
+        // =========================================================
+        // 4. TELEMETRY
+        // =========================================================
+        DAB_Telemetry_Transmit_Binary(&dab_sensors, &dab_meas, current_phase_command,
+                                      current_direction);
 
         delay_loop();
     }
