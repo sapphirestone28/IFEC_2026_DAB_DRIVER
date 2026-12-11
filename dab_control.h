@@ -99,10 +99,10 @@
     #define V_BAT_CV_MIN_TARGET     233.3f
     #define THRESH_G2V_ENTER        285.0f
     #define THRESH_V2G_ENTER        245.0f
-    #define P_CHG_LIMIT_W           660.0f   // Perfect intersection (660W / 2.47A = 267.2V Crossover)
-    #define P_DCHG_LIMIT_W          660.0f
-    #define I_CC_LIMIT_A            2.47f    // Safely held below hardware 2.5A limits!
-    #define I_DCHG_LIMIT_A          2.47f
+    #define P_CHG_LIMIT_W           550.0f   
+    #define P_DCHG_LIMIT_W          550.0f
+    #define I_CC_LIMIT_A            2.0f    // Safely held below hardware 2.5A limits!
+    #define I_DCHG_LIMIT_A          2.0f
     #define V_BAT_TAPER_START       238.3f
     #define I_CUTOFF_LIMIT_A        0.20f
 
