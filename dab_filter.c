@@ -51,7 +51,7 @@ float DAB_Run_Voltage_Filter(Voltage_Filter_t *filt, uint16_t new_adc_sample)
     filt->buffer[filt->index] = new_adc_sample;
     filt->sum += new_adc_sample;
     
-    // Optimized circular buffer (Faster than Modulo % operator)
+    // Optimized circular buffer 
     filt->index++;
     if(filt->index >= VOLTAGE_BUF_SIZE) {
         filt->index = 0;

@@ -75,15 +75,15 @@ __interrupt void DAB_Fast_ISR(void)
     // =========================================================
 
     // --> CLOSED LOOP ACTIVE: PI controllers calculate phase and direction
-    //DAB_Run_Control(&dab_meas, (float*)&active_phase_pu, (int*)&active_direction);
+    DAB_Run_Control(&dab_meas, (float*)&active_phase_pu, (int*)&active_direction);
 
     // ---> OPEN LOOP (Manual Override): Uncomment below block to run Open-Loop
 
     // Safety clamp user input BEFORE math
-    if (test_phase > 25.0f)
-        test_phase = 25.0f;
-    if (test_phase < 25.0f)
-        test_phase = 25.0f;
+    // if (test_phase > 35.0f)
+    //     test_phase = 35.0f;
+    // if (test_phase < 35.0f)
+    //     test_phase = 35.0f;
 
     // Convert Degrees to PU (1 / 360 = 0.0027777778f)
     active_phase_pu = test_phase * 0.0027777778f;
@@ -97,12 +97,14 @@ __interrupt void DAB_Fast_ISR(void)
     // 6. Send commands to Hardware
     DAB_HAL_updatePhaseShift(active_phase_pu, active_direction);
 
-    // 7. Clear InterruptsaGGGGGGGGGGGGN
+    // 7. Clear Interrupts
     ADC_clearInterruptStatus(myADC1_BASE, ADC_INT_NUMBER1);
     ADC_clearInterruptStatus(myADC2_BASE, ADC_INT_NUMBER1);
 
     isr_end_time = CPUTimer_getTimerCount(myCPUTIMER0_BASE);
     isr_total_cycles = isr_start_time - isr_end_time;
+
+    
 
     GPIO_writePin(myGPIOdebug, 0); // End ISR Profiling
     Interrupt_clearACKGroup(INTERRUPT_ACK_GROUP1);
